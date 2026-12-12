@@ -7,19 +7,24 @@ class Prog::Vnet::PrivateLinkServiceNexus < Prog::Base
 
   DEFAULT_POSTGRES_PORTS = [[5432, 5432], [6432, 6432]].freeze
 
-  def self.assemble(project_id:, private_subnet_id:, name:, allowed_principals:, postgres_resource_id:, ports:, ip_address_type:, aws_supported_regions:, aws_allowed_vpc_endpoints:)
+  def self.assemble(project_id:, private_subnet_id:, name:, allowed_principals:, postgres_resource_id:, ports:, ip_address_type:, aws_supported_regions: [], aws_allowed_vpc_endpoints: [])
     DB.transaction do
       unless (ps = PrivateSubnet[private_subnet_id])
         fail "No existing private subnet"
       end
-      fail "Private link services are only supported on AWS" unless ps.location.aws?
+      provider = ps.location.provider
+      fail "Private link services are only supported on AWS and GCP" unless %w[aws gcp].include?(provider)
       fail "Private link service must have at least one port" if ports.empty?
+      if provider == "gcp"
+        validate_gcp(ps, PostgresResource[postgres_resource_id], ports)
+        ip_address_type = "dual"
+      end
       unless (aws_supported_regions - PrivateLinkServiceAwsResource::SUPPORTED_REGIONS).empty?
         fail "Unsupported AWS region for cross-region access"
       end
       Validation.validate_name(name)
 
-      private_dns_name = PrivateLinkService.default_private_dns_name(PostgresResource[postgres_resource_id]) if postgres_resource_id
+      private_dns_name = PrivateLinkService.default_private_dns_name(PostgresResource[postgres_resource_id]) if postgres_resource_id && provider == "aws"
 
       pls = PrivateLinkService.create(
         project_id:,
@@ -38,13 +43,28 @@ class Prog::Vnet::PrivateLinkServiceNexus < Prog::Base
         return: :primary_key,
       )
 
-      aws = PrivateLinkServiceAwsResource.create_with_id(pls, supported_regions: Sequel.pg_array((aws_supported_regions - [ps.location.name]).uniq.sort, :text))
-      unless aws_allowed_vpc_endpoints.empty?
-        PrivateLinkServiceAwsAllowedEndpoint.multi_insert(aws_allowed_vpc_endpoints.map { |vpc_endpoint_id, description| {private_link_service_aws_resource_id: aws.id, vpc_endpoint_id:, description:} })
+      if provider == "gcp"
+        PrivateLinkServiceGcpResource.create_with_id(pls, gcp_vpc_id: ps.gcp_vpc.id)
+      else
+        aws = PrivateLinkServiceAwsResource.create_with_id(pls, supported_regions: Sequel.pg_array((aws_supported_regions - [ps.location.name]).uniq.sort, :text))
+        unless aws_allowed_vpc_endpoints.empty?
+          PrivateLinkServiceAwsAllowedEndpoint.multi_insert(aws_allowed_vpc_endpoints.map { |vpc_endpoint_id, description| {private_link_service_aws_resource_id: aws.id, vpc_endpoint_id:, description:} })
+        end
+        PrivateLinkServicePortAwsResource.import([:id], port_ids.zip)
       end
-      PrivateLinkServicePortAwsResource.import([:id], port_ids.zip)
 
-      Strand.create_with_id(pls, prog: "Vnet::Aws::PrivateLinkServiceNexus", label: "start")
+      Strand.create_with_id(pls, prog: "Vnet::#{provider.capitalize}::PrivateLinkServiceNexus", label: "start")
     end
+  end
+
+  def self.validate_gcp(ps, pg, ports)
+    fail Validation::ValidationFailed.new("postgres_resource_id" => "A GCP service needs a PostgreSQL resource") unless pg
+    unless pg.use_separate_management_nic? && pg.servers.all? { it.vm.management_nic }
+      fail Validation::ValidationFailed.new("postgres_resource_id" => "The PostgreSQL resource must use dual-NIC servers")
+    end
+    unless ports.all? { |port, target_port| port == target_port }
+      fail Validation::ValidationFailed.new("ports" => "GCP does not remap ports: port and target port must be equal")
+    end
+    fail Validation::ValidationFailed.new("private_subnet_id" => "The private subnet has no GCP VPC yet") unless ps.gcp_vpc
   end
 end

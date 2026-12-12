@@ -3,13 +3,18 @@
 class Clover
   # Providers with a web implementation: views/networking/private_link_service/<provider>/,
   # a private_link_service_<provider>_post helper and an entry below.
-  PRIVATE_LINK_SERVICE_PROVIDERS = %w[aws].freeze
+  PRIVATE_LINK_SERVICE_PROVIDERS = %w[aws gcp].freeze
 
   PRIVATE_LINK_SERVICE_PROVIDER_UI = {
     "aws" => {
       label: "AWS service endpoints",
       blurb: "Expose a PostgreSQL resource to other AWS accounts through AWS PrivateLink.",
       create: "Create AWS service endpoint",
+    },
+    "gcp" => {
+      label: "GCP Private Service Connect",
+      blurb: "Expose a PostgreSQL resource to other GCP projects through Private Service Connect.",
+      create: "Create GCP PSC service",
     },
   }.freeze
 
@@ -46,7 +51,7 @@ class Clover
   def private_link_service_list(provider)
     @provider = provider
     @private_link_services = private_link_service_in_provider(dataset_authorize(@project.private_link_services_dataset, "PrivateLinkService:view"), :private_link_service, provider)
-      .eager(:location, :private_subnet, :postgres_resource, :strand, :semaphores, :private_link_service_aws_resource)
+      .eager(:location, :private_subnet, :postgres_resource, :strand, :semaphores, :private_link_service_aws_resource, :private_link_service_gcp_resource)
       .order(Sequel[:private_link_service][:name])
       .all
     view "networking/private_link_service/index"
@@ -68,6 +73,27 @@ class Clover
     allowed_principals = private_link_service_principals_param
     aws_supported_regions = private_link_service_supported_regions_param(ps, typecast_params.array(:nonempty_str, "aws_supported_regions"))
     private_link_service_create(name, ps, private_link_service_postgres_param(ps), allowed_principals:, ip_address_type: private_link_service_ip_address_type_param, aws_supported_regions:, aws_allowed_vpc_endpoints: [])
+  end
+
+  def private_link_service_gcp_post
+    authorize("PrivateLinkService:create", @project)
+    name = typecast_params.nonempty_str!("name")
+    postgres_resource_id = typecast_params.ubid_uuid("postgres_resource_id")
+    pg = postgres_resource_id && authorized_object(association: :postgres_resources, key: "postgres_resource_id", perm: "Postgres:edit", id: postgres_resource_id)
+    unless pg&.location&.gcp?
+      fail Validation::ValidationFailed.new("postgres_resource_id" => "Select a GCP PostgreSQL resource to expose")
+    end
+    ps = pg.private_subnet
+    private_link_service_create(name, ps, pg, allowed_principals: [], ip_address_type: "dual")
+  end
+
+  def private_link_service_gcp_consumer_lists_param
+    accept = typecast_params.str("consumer_accept_list").to_s.lines.map(&:strip).reject(&:empty?).map do |line|
+      value, limit = line.split(/[\s,]+/, 2)
+      [value, limit&.to_i]
+    end
+    reject = typecast_params.str("consumer_reject_list").to_s.lines.map(&:strip).reject(&:empty?)
+    [typecast_params.nonempty_str!("consumer_type"), accept, reject]
   end
 
   def private_link_service_api_post(name)
@@ -94,10 +120,10 @@ class Clover
   end
 
   # Creating needs sight of the subnet, not the right to edit it.
-  def private_link_service_subnet_param(location_id: nil)
+  def private_link_service_subnet_param(location_id: nil, provider: "aws")
     ps = authorized_private_subnet(location_id:)
-    unless ps&.location&.aws?
-      fail Validation::ValidationFailed.new("private_subnet_id" => "Private subnet not found in an AWS location")
+    unless ps&.location&.provider == provider
+      fail Validation::ValidationFailed.new("private_subnet_id" => "Private subnet not found in #{(provider == "aws") ? "an AWS" : "a GCP"} location")
     end
     ps
   end
@@ -113,7 +139,7 @@ class Clover
   end
 
   # The caller has authorized PrivateLinkService:create.
-  def private_link_service_create(name, ps, pg, allowed_principals:, ip_address_type:, aws_supported_regions:, aws_allowed_vpc_endpoints:)
+  def private_link_service_create(name, ps, pg, allowed_principals:, ip_address_type:, aws_supported_regions: [], aws_allowed_vpc_endpoints: [])
     ports = private_link_service_ports_param
 
     if @project.private_link_services_dataset.where(location_id: ps.location_id, name:).any?
@@ -242,7 +268,7 @@ class Clover
     ports = typecast_params.array(:pos_int, "ports")
     return Prog::Vnet::PrivateLinkServiceNexus::DEFAULT_POSTGRES_PORTS if ports.nil?
 
-    target_ports = typecast_params.array(:pos_int, "target_ports") || []
+    target_ports = typecast_params.array(:pos_int, "target_ports") || ports
     if ports.empty? || ports.length != target_ports.length
       fail Validation::ValidationFailed.new("ports" => "Each port needs a target port and at least one port is required")
     end

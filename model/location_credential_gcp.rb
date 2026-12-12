@@ -49,6 +49,36 @@ class LocationCredentialGcp < Sequel::Model
     @network_firewall_policies_client ||= V1::NetworkFirewallPolicies::Rest::Client.new(&config_block)
   end
 
+  def service_attachments_client
+    @service_attachments_client ||= V1::ServiceAttachments::Rest::Client.new(&config_block)
+  end
+
+  def forwarding_rules_client
+    @forwarding_rules_client ||= V1::ForwardingRules::Rest::Client.new(&config_block)
+  end
+
+  def region_backend_services_client
+    @region_backend_services_client ||= V1::RegionBackendServices::Rest::Client.new(&config_block)
+  end
+
+  def region_health_checks_client
+    @region_health_checks_client ||= V1::RegionHealthChecks::Rest::Client.new(&config_block)
+  end
+
+  def network_endpoint_groups_client
+    @network_endpoint_groups_client ||= V1::NetworkEndpointGroups::Rest::Client.new(&config_block)
+  end
+
+  def compute_rest_patch(path, body)
+    uri = URI("https://compute.googleapis.com/compute/v1/#{path}")
+    headers = auth_credentials.apply({"content-type" => "application/json"})
+    response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: API_TIMEOUT, read_timeout: API_TIMEOUT) do
+      it.patch(uri.request_uri, JSON.generate(body), headers)
+    end
+    fail "GCP PATCH #{path} failed: #{response.code} #{response.body}" unless response.is_a?(Net::HTTPSuccess)
+    JSON.parse(response.body)
+  end
+
   def crm_client
     @crm_client ||= api_service(Google::Apis::CloudresourcemanagerV3::CloudResourceManagerService.new)
   end

@@ -1,0 +1,88 @@
+<%# locals: (pls:) %>
+
+<% gcp = pls.private_link_service_gcp_resource
+edit_perm = has_permission?("PrivateLinkService:edit", pls.id)
+accepted = gcp.accept_values
+rejected = gcp.consumer_reject_list.to_a
+decision_value = lambda do |conn|
+  case gcp.consumer_type
+  when "endpoint" then conn.endpoint_url
+  when "project" then conn.consumer_project
+  else conn.consumer_network
+  end
+end %>
+
+<div class="p-6 space-y-6">
+  <div class="overflow-hidden rounded-lg shadow ring-1 ring-black ring-opacity-5 bg-white">
+    <div class="px-4 py-5 sm:p-6 space-y-4">
+      <h3 class="text-base font-semibold leading-6 text-gray-900">Approve a consumer endpoint</h3>
+
+      <p class="text-sm text-gray-500">
+        Nothing is approved automatically. The consumer creates a Private Service Connect endpoint to
+        <span class="font-mono"><%= gcp.service_attachment_uri || "the service attachment" %></span>
+        and gives you its PSC connection ID. The endpoint must exist before it can be approved. This service accepts
+        consumers by <strong><%= gcp.consumer_type %></strong>, so a decision applies to the connection's
+        <%= gcp.consumer_type %>.
+      </p>
+
+      <% if edit_perm %>
+        <% form(action: "#{path(pls)}/connection-decision", method: :post, id: "form-private-link-service-connection-decision") do %>
+          <div class="flex gap-2 items-end">
+            <div class="w-80">
+              <%== part(
+                "components/form/text",
+                name: "psc_connection_id",
+                label: "PSC connection ID",
+                attributes: {placeholder: "123456789012345678", required: true}
+              ) %>
+            </div>
+
+            <button type="submit" name="decision" value="accept" class="rounded-md bg-orange-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-orange-700">Accept</button>
+            <button type="submit" name="decision" value="reject" class="rounded-md bg-rose-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-rose-700">Reject</button>
+          </div>
+        <% end %>
+      <% end %>
+    </div>
+  </div>
+
+  <%== part(
+    "components/table_card",
+    title: "Connections",
+    headers: ["PSC connection ID", "Status", "Endpoint", "Consumer project", "Consumer network", "Decision", ""],
+    rows: gcp.connections.map do |conn|
+      value = decision_value.call(conn)
+      decision = if rejected.include?(value)
+        "Rejected"
+      elsif accepted.include?(value)
+        "Accepted"
+      else
+        "None"
+      end
+      [
+        [
+          [conn.psc_connection_id, {copyable: true}],
+          conn.status,
+          conn.endpoint_name,
+          conn.consumer_project,
+          conn.consumer_network.to_s.split("/").last,
+          decision,
+          conn.refreshed_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+        ],
+        {id: "pl-conn-#{conn.psc_connection_id}"}
+      ]
+    end,
+    empty_state: {
+      icon: "hero-globe-alt",
+      title: "No connections",
+      description: "No consumer endpoint has connected to this service yet."
+    }
+  ) %>
+
+  <% if edit_perm %>
+    <% form(action: "#{path(pls)}/refresh-connections", method: :post, id: "form-private-link-service-refresh-connections") do %>
+      <div class="flex justify-end">
+        <%== part("components/form/submit_button", text: "Refresh from GCP") %>
+      </div>
+    <% end %>
+  <% end %>
+</div>

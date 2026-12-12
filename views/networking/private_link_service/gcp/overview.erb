@@ -1,0 +1,19 @@
+<%# locals: (pls:) %>
+
+<% gcp = pls.private_link_service_gcp_resource
+targets = Vm.where(id: gcp.registered_target_vm_ids.to_a).all %>
+
+<div>
+  <h3 class="text-base font-semibold leading-6 text-gray-900 pb-2" id="gcp-psc-heading">GCP Private Service Connect</h3>
+
+  <%== part("components/kv_data_card", data: [
+    ["Service Attachment", gcp.service_attachment_uri || "Provisioning", { copyable: !gcp.service_attachment_uri.nil? }],
+    ["Forwarding Rule IP", gcp.forwarding_rule_ip&.to_s || "Provisioning"],
+    ["Registered Target", targets.empty? ? "None" : targets.map { "#{it.name} (#{it.private_ipv4})" }.join(", ")],
+    ["PSC NAT Subnets", gcp.nat_subnets.empty? ? "None" : gcp.nat_subnets.map { it.cidr.to_s }.join(", ")],
+    ["Consumer Type", gcp.consumer_type],
+    ["Accepted Consumers", gcp.accept_values.empty? ? "None (service is closed)" : gcp.accept_values.join(", ")],
+    ["Rejected Consumers", gcp.consumer_reject_list.to_a.empty? ? "None" : gcp.consumer_reject_list.to_a.join(", ")],
+    ["Consumers", "IPv4 and IPv6 endpoints"]
+  ]) %>
+</div>

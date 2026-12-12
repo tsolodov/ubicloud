@@ -92,6 +92,45 @@ class Clover
           r.redirect pls, "/settings"
         end
 
+        r.post "connection-decision" do
+          authorize("PrivateLinkService:edit", pls)
+          handle_validation_failure("networking/private_link_service/show") { @page = "connections" }
+          psc_connection_id = typecast_params.nonempty_str!("psc_connection_id")
+          action = typecast_params.nonempty_str!("decision")
+
+          DB.transaction do
+            pls.private_link_service_gcp_resource.decide_connection(psc_connection_id, action)
+            audit_log(pls, "update")
+          end
+
+          flash["notice"] = "Connection #{psc_connection_id}: #{action} is being applied to the service attachment."
+          r.redirect pls, "/connections"
+        end
+
+        r.post "refresh-connections" do
+          authorize("PrivateLinkService:edit", pls)
+          DB.transaction do
+            pls.private_link_service_gcp_resource.refresh_connections
+            audit_log(pls, "update")
+          end
+
+          r.redirect pls, "/connections"
+        end
+
+        r.post "consumer-access" do
+          authorize("PrivateLinkService:edit", pls)
+          handle_validation_failure("networking/private_link_service/show") { @page = "settings" }
+          type, accept, reject = private_link_service_gcp_consumer_lists_param
+
+          DB.transaction do
+            pls.private_link_service_gcp_resource.update_consumer_lists(type, accept, reject)
+            audit_log(pls, "update")
+          end
+
+          flash["notice"] = "Consumer access updated, it is being applied to the service attachment."
+          r.redirect pls, "/settings"
+        end
+
         r.post "attach-postgres" do
           authorize("PrivateLinkService:edit", pls)
           handle_validation_failure("networking/private_link_service/show") { @page = "postgres" }
