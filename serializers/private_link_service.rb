@@ -29,10 +29,13 @@ class Serializers::PrivateLinkService < Serializers::Base
       service_attachment_uri: gcp.service_attachment_uri,
       forwarding_rule_ip: gcp.forwarding_rule_ip&.to_s,
       nat_cidrs: gcp.nat_subnets.map { it.cidr.to_s },
-      consumer_type: gcp.consumer_type,
+      private_dns_state: gcp.private_dns_state,
+      private_dns_error: gcp.private_dns_error,
       accept_list: gcp.accept_entries.map { |value, connection_limit| {value:, connection_limit:} },
-      reject_list: gcp.consumer_reject_list.to_a,
-      connections: gcp.connections.map { {psc_connection_id: it.psc_connection_id, status: it.status, endpoint: it.endpoint_url, consumer_network: it.consumer_network} },
+      approved_endpoints: gcp.approved_endpoints,
+      approved_psc_connections: gcp.approved_psc_connections,
+      approved_projects: gcp.approved_projects,
+      approved_networks: gcp.approved_networks,
     }
   end
 

@@ -340,6 +340,58 @@ RSpec.describe Clover, "private-link-service" do
       end
     end
 
+    describe "GCP consumer access" do
+      let(:gcp_location) {
+        Location.create(name: "gcp-us-central1", provider: "gcp", project_id: project.id,
+          display_name: "gcp-us-central1", ui_name: "GCP US Central 1", visible: true)
+      }
+      let(:pls) {
+        ps = PrivateSubnet.create(name: "ps-gcp", location_id: gcp_location.id, project_id: project.id, net4: "10.0.0.0/26", net6: "fdfa:b5aa:14a3:4a3d::/64")
+        pls = PrivateLinkService.create(project_id: project.id, location_id: gcp_location.id, private_subnet_id: ps.id, name: "psc-1")
+        Strand.create_with_id(pls, prog: "Vnet::Gcp::PrivateLinkServiceNexus", label: "wait")
+        vpc = GcpVpc.create(project_id: project.id, location_id: gcp_location.id, name: "ubicloud-vpc-test")
+        PrivateLinkServiceGcpResource.create_with_id(pls, gcp_vpc_id: vpc.id, **PrivateLinkServiceGcpResource.initial_names(pls.ubid))
+        pls
+      }
+      let(:url) { "/project/#{project.ubid}/location/#{gcp_location.display_name}/private-link-service/#{pls.name}" }
+      let(:endpoint) { "projects/consumer-project/regions/us-central1/forwardingRules/1673827880183912117" }
+
+      before do
+        project.set_ff_private_link_service_gcp(true)
+      end
+
+      it "takes PSC connection IDs and endpoints together" do
+        patch url, {gcp: {approved_endpoints: [{endpoint:, description: "team a"}], approved_psc_connections: [{psc_connection_id: "42"}]}}.to_json
+        expect(last_response.status).to eq 200
+        expect(body["gcp"]).not_to have_key "consumer_type"
+        expect(body["gcp"]["approved_endpoints"]).to eq [{"endpoint" => endpoint, "connected" => false, "status" => nil, "description" => "team a"}]
+        expect(body["gcp"]["approved_psc_connections"].map { it["psc_connection_id"] }).to eq ["42"]
+      end
+
+      it "rejects mixing endpoints, projects and networks" do
+        patch url, {gcp: {approved_endpoints: [{endpoint:}], approved_projects: [{project: "consumer-project"}]}}.to_json
+        expect(last_response.status).to eq 400
+        expect(body.dig("error", "details", "approved_endpoints")).to include "A service accepts consumers of one kind"
+
+        patch url, {gcp: {approved_endpoints: [{endpoint:}]}}.to_json
+        expect(last_response.status).to eq 200
+
+        # Entries of another kind are refused while the endpoint is approved.
+        patch url, {gcp: {approved_networks: [{network: "projects/consumer-project/global/networks/vpc"}]}}.to_json
+        expect(last_response.status).to eq 400
+        expect(body.dig("error", "details", "approved_networks")).to include "This one has PSC endpoints and PSC connection IDs, so VPC networks cannot be added"
+        patch url, {gcp: {approved_projects: [{project: "consumer-project"}]}}.to_json
+        expect(last_response.status).to eq 400
+        expect(pls.private_link_service_gcp_resource.approved_endpoints.size).to eq 1
+
+        # The kind is changed by emptying the old lists in the same request.
+        patch url, {gcp: {approved_endpoints: [], approved_projects: [{project: "consumer-project", connection_limit: 2}]}}.to_json
+        expect(last_response.status).to eq 200
+        expect(body["gcp"]["approved_endpoints"]).to eq []
+        expect(body["gcp"]["approved_projects"].map { [it["project"], it["connection_limit"]] }).to eq [["consumer-project", 2]]
+      end
+    end
+
     describe "under a PostgreSQL resource" do
       it "shows the service exposing the resource" do
         assemble_pls("pl-pg", pg.private_subnet, postgres_resource_id: pg.id)

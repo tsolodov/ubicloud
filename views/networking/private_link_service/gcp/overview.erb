@@ -1,7 +1,13 @@
 <%# locals: (pls:) %>
 
 <% gcp = pls.private_link_service_gcp_resource
-targets = Vm.where(id: gcp.registered_target_vm_ids.to_a).all %>
+targets = Vm.where(id: gcp.registered_target_vm_ids.to_a).all
+dns = case gcp.private_dns_state
+when nil then "Not configured"
+when "active" then "#{gcp.private_dns_name} (consumers resolve <endpoint name>.#{gcp.private_dns_domain})"
+when "pending" then "#{gcp.private_dns_name} (pending, set when the service attachment is created)"
+else "#{gcp.private_dns_name} (not applied, the service has no DNS domain: #{gcp.private_dns_error})"
+end %>
 
 <div>
   <h3 class="text-base font-semibold leading-6 text-gray-900 pb-2" id="gcp-psc-heading">GCP Private Service Connect</h3>
@@ -11,9 +17,8 @@ targets = Vm.where(id: gcp.registered_target_vm_ids.to_a).all %>
     ["Forwarding Rule IP", gcp.forwarding_rule_ip&.to_s || "Provisioning"],
     ["Registered Target", targets.empty? ? "None" : targets.map { "#{it.name} (#{it.private_ipv4})" }.join(", ")],
     ["PSC NAT Subnets", gcp.nat_subnets.empty? ? "None" : gcp.nat_subnets.map { it.cidr.to_s }.join(", ")],
-    ["Consumer Type", gcp.consumer_type],
+    ["Private DNS Domain", dns],
     ["Accepted Consumers", gcp.accept_values.empty? ? "None (service is closed)" : gcp.accept_values.join(", ")],
-    ["Rejected Consumers", gcp.consumer_reject_list.to_a.empty? ? "None" : gcp.consumer_reject_list.to_a.join(", ")],
     ["Consumers", "IPv4 and IPv6 endpoints"]
   ]) %>
 </div>

@@ -37,6 +37,7 @@ class Clover < Roda
         ::PostgresResource => [:default_version, :ha_type_none, :generate_postgres_options, :maintenance_hour_options, :maintenance_window_days_mask],
         ::PostgresServer => [:victoria_metrics_client, :restart_sensitive_params],
         ::PrivateLinkServiceAwsResource => [:supported_regions],
+        ::PrivateLinkServiceGcpResource => [:allowed_ports],
         ::SubjectTag => [:admin_tag?, :options_for_project, :subject_id_map_for_project_and_accounts],
         ::UsageAlert => [:create, :find_or_new],
         ::VictoriaMetricsResource => [:client_for_project],

@@ -78,31 +78,73 @@ class Clover
   def private_link_service_gcp_post
     authorize("PrivateLinkService:create", @project)
     name = typecast_params.nonempty_str!("name")
+    pg = private_link_service_gcp_postgres_param
+    private_link_service_create(name, pg.private_subnet, pg, allowed_principals: [], ip_address_type: "dual", gcp_private_dns_name: typecast_params.str("private_dns_name"))
+  end
+
+  # A GCP service is made for a PostgreSQL resource and lives in its subnet.
+  def private_link_service_gcp_postgres_param
     postgres_resource_id = typecast_params.ubid_uuid("postgres_resource_id")
     pg = postgres_resource_id && authorized_object(association: :postgres_resources, key: "postgres_resource_id", perm: "Postgres:edit", id: postgres_resource_id)
     unless pg&.location&.gcp?
       fail Validation::ValidationFailed.new("postgres_resource_id" => "Select a GCP PostgreSQL resource to expose")
     end
-    ps = pg.private_subnet
-    private_link_service_create(name, ps, pg, allowed_principals: [], ip_address_type: "dual")
+    pg
   end
 
-  def private_link_service_gcp_consumer_lists_param
-    accept = typecast_params.str("consumer_accept_list").to_s.lines.map(&:strip).reject(&:empty?).map do |line|
-      value, limit = line.split(/[\s,]+/, 2)
-      [value, limit&.to_i]
+  # Form fields of each way's rows on the Consumer access card,
+  # in the order update_consumer_access takes an entry's parts.
+  GCP_CONSUMER_FORM_FIELDS = {
+    "psc_connection" => %w[psc_connection_ids psc_connection_descriptions],
+    "endpoint" => %w[endpoints endpoint_descriptions],
+    "project" => %w[project_ids project_connection_limits project_descriptions],
+    "network" => %w[network_urls network_connection_limits network_descriptions],
+  }.freeze
+
+  # API fields, one list per way; a request may set any of them.
+  GCP_CONSUMER_API_FIELDS = {
+    "approved_psc_connections" => ["psc_connection", %w[psc_connection_id description]],
+    "approved_endpoints" => ["endpoint", %w[endpoint description]],
+    "approved_projects" => ["project", %w[project connection_limit description]],
+    "approved_networks" => ["network", %w[network connection_limit description]],
+  }.freeze
+
+  # The page posts all four lists, each replaced by what was posted for
+  # it. Blank rows are placeholders that update_consumer_access drops.
+  def private_link_service_gcp_consumer_access_form_param
+    GCP_CONSUMER_FORM_FIELDS.transform_values do |fields|
+      columns = fields.map { typecast_params.array(:str, it) || [] }
+      columns.first.zip(*columns.drop(1))
     end
-    reject = typecast_params.str("consumer_reject_list").to_s.lines.map(&:strip).reject(&:empty?)
-    [typecast_params.nonempty_str!("consumer_type"), accept, reject]
+  end
+
+  # [lists, keys] for update_consumer_access, from the lists the request
+  # gives; a list left out is unchanged. keys maps each way to its field.
+  def private_link_service_gcp_consumer_access_api_param(section)
+    lists = {}
+    keys = {}
+    GCP_CONSUMER_API_FIELDS.each do |field, (way, columns)|
+      next unless section.present?(field)
+
+      lists[way] = section.array!(:Hash, field).map { |entry| columns.map { entry[it] } }
+      keys[way] = field
+    end
+    [lists, keys]
   end
 
   def private_link_service_api_post(name)
     authorize("PrivateLinkService:create", @project)
-    ps = private_link_service_subnet_param(location_id: @location.id)
+    ps = private_link_service_subnet_param(location_id: @location.id, provider: @location.provider)
     private_link_service_api_create(name, ps, private_link_service_postgres_param(ps))
   end
 
+  # A GCP service has no provider section: its only setting at create is the
+  # optional private DNS domain, which is neutral and so top level.
   def private_link_service_api_create(name, ps, pg)
+    if ps.location.gcp?
+      return private_link_service_create(name, ps, pg, allowed_principals: [], ip_address_type: "dual", gcp_private_dns_name: typecast_params.str("private_dns_name"))
+    end
+
     aws = typecast_params["aws"]
     allowed_principals = private_link_service_clean_principals(aws.array!(:nonempty_str, "allowed_principals"))
     aws_supported_regions = private_link_service_supported_regions_param(ps, aws.array(:nonempty_str, "supported_regions"), key: "supported_regions")
@@ -139,7 +181,7 @@ class Clover
   end
 
   # The caller has authorized PrivateLinkService:create.
-  def private_link_service_create(name, ps, pg, allowed_principals:, ip_address_type:, aws_supported_regions: [], aws_allowed_vpc_endpoints: [])
+  def private_link_service_create(name, ps, pg, allowed_principals:, ip_address_type:, aws_supported_regions: [], aws_allowed_vpc_endpoints: [], gcp_private_dns_name: nil)
     ports = private_link_service_ports_param
 
     if @project.private_link_services_dataset.where(location_id: ps.location_id, name:).any?
@@ -160,6 +202,7 @@ class Clover
         ip_address_type:,
         aws_supported_regions:,
         aws_allowed_vpc_endpoints:,
+        gcp_private_dns_name:,
       )
       audit_log(strand.subject, "create")
       strand.subject
@@ -177,6 +220,15 @@ class Clover
   def private_link_service_api_patch(pls)
     authorize("PrivateLinkService:edit", pls)
     principals = regions = endpoints = nil
+    lists = {}
+    if typecast_params.present?("gcp")
+      unless pls.private_link_service_gcp_resource
+        fail Validation::ValidationFailed.new("gcp" => "Only a private link service in a GCP location has GCP settings")
+      end
+      section = typecast_params["gcp"]
+      lists, keys = private_link_service_gcp_consumer_access_api_param(section)
+    end
+
     if typecast_params.present?("aws")
       section = typecast_params["aws"]
       principals = private_link_service_clean_principals(section.array!(:nonempty_str, "allowed_principals")) if section.present?("allowed_principals")
@@ -184,8 +236,9 @@ class Clover
       regions = (list = section.array(:nonempty_str, "supported_regions")) && private_link_service_supported_regions_param(pls.private_subnet, list, key: "supported_regions")
     end
 
-    if principals || endpoints || regions
+    if principals || endpoints || regions || !lists.empty?
       DB.transaction do
+        pls.private_link_service_gcp_resource.update_consumer_access(lists, keys:) unless lists.empty?
         pls.update_allowed_principals(principals) if principals
         pls.private_link_service_aws_resource.update_allowed_endpoints(endpoints) if endpoints
         pls.private_link_service_aws_resource.update_supported_regions(regions) if regions

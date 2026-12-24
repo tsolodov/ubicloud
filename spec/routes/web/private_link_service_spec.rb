@@ -755,6 +755,166 @@ RSpec.describe Clover, "private link service" do
       end
     end
 
+    describe "GCP connections tab" do
+      let(:gcp_location) {
+        Location.create(name: "gcp-us-central1", provider: "gcp", project_id: project.id,
+          display_name: "gcp-us-central1", ui_name: "GCP US Central 1", visible: true)
+      }
+      let(:pls) {
+        ps = PrivateSubnet.create(name: "ps-gcp", location_id: gcp_location.id, project_id: project.id, net4: "10.0.0.0/26", net6: "fdfa:b5aa:14a3:4a3d::/64")
+        pls = PrivateLinkService.create(project_id: project.id, location_id: gcp_location.id, private_subnet_id: ps.id, name: "psc-1")
+        Strand.create_with_id(pls, prog: "Vnet::Gcp::PrivateLinkServiceNexus", label: "wait")
+        vpc = GcpVpc.create(project_id: project.id, location_id: gcp_location.id, name: "ubicloud-vpc-test")
+        PrivateLinkServiceGcpResource.create_with_id(pls, gcp_vpc_id: vpc.id, **PrivateLinkServiceGcpResource.initial_names(pls.ubid))
+        pls
+      }
+      let(:endpoint) { "projects/consumer-project/regions/us-central1/forwardingRules/1673827880183912117" }
+
+      def approve(position, **)
+        PrivateLinkServiceGcpAllowedEndpoint.create(private_link_service_gcp_resource_id: pls.id, position:, kind: "endpoint", **)
+      end
+
+      before do
+        project.set_ff_private_link_service_gcp(true)
+      end
+
+      it "offers an optional private DNS domain on the create form" do
+        visit "#{project.path}/private-link-service/gcp/create"
+        expect(page.status_code).to eq 200
+        expect(page).to have_content "Private DNS (optional)"
+        expect(page).to have_content "GCP checks the ownership of the domain"
+        expect(page).to have_field("private_dns_name")
+        expect(page).to have_no_css("input[name=private_dns_name][required]")
+      end
+
+      it "shows the private DNS domain and its state on the overview" do
+        visit "#{project.path}#{pls.path}"
+        expect(page).to have_content "Private DNS Domain Not configured"
+
+        # A wildcard is shown as given; the domain is what follows it.
+        pls.update(private_dns_name: "*.us-central1.p.example.com")
+        visit "#{project.path}#{pls.path}"
+        expect(page).to have_content "*.us-central1.p.example.com (pending, set when the service attachment is created)"
+
+        gcp = pls.private_link_service_gcp_resource
+        gcp.update(service_attachment_uri: "projects/p/regions/us-central1/serviceAttachments/psc-#{pls.ubid}")
+        visit "#{project.path}#{pls.path}"
+        expect(page).to have_content "us-central1.p.example.com (consumers resolve <endpoint name>.us-central1.p.example.com)"
+
+        # GCP refused the domain: the service exists, without it.
+        gcp.update(private_dns_error: "Domain is not verified")
+        visit "#{project.path}#{pls.path}"
+        expect(page).to have_content "us-central1.p.example.com (not applied, the service has no DNS domain: Domain is not verified)"
+      end
+
+      it "shows an endpoint approved by PSC connection ID in the PSC endpoints view, read-only and with a note" do
+        approve(0, psc_connection_id: "132500888008261634", value: endpoint, connected: true, status: "ACCEPTED", description: "analytics team")
+        approve(1, psc_connection_id: "999", description: "not matched yet")
+        visit "#{project.path}#{pls.path}/connections"
+        expect(page.status_code).to eq 200
+
+        # Managed where it was approved: the PSC connection IDs list.
+        expect(page).to have_no_select("consumer_type")
+        expect(page).to have_field("psc_connection_ids[]", with: "132500888008261634")
+        expect(page).to have_field("psc_connection_ids[]", with: "999")
+
+        within "#pl-endpoints-by-psc-connection" do
+          expect(page).to have_content "Approved by PSC connection ID"
+          expect(page).to have_content "they cannot be changed here"
+          expect(page).to have_content endpoint
+          expect(page).to have_content "approved as PSC connection ID 132500888008261634, ACCEPTED - analytics team"
+          # An ID without an endpoint yet has nothing to show here.
+          expect(page).to have_no_content "999"
+          expect(page).to have_no_css "input, select, textarea, button"
+        end
+
+        # Shown in the PSC endpoints view, below its own rows, which stay empty.
+        within "#pl-consumer-section-endpoint" do
+          expect(page).to have_css "#pl-endpoints-by-psc-connection"
+          expect(page).to have_field("endpoints[]", with: "", count: 1)
+          expect(page).to have_no_field("endpoints[]", with: endpoint)
+        end
+      end
+
+      it "keeps PSC connection IDs and endpoints together and greys out the other kinds" do
+        approve(0, psc_connection_id: "132500888008261634", value: endpoint, connected: true, status: "ACCEPTED")
+        other = "projects/consumer-project/regions/us-central1/forwardingRules/42"
+        visit "#{project.path}#{pls.path}/connections"
+        _csrf = csrf_token("form-private-link-service-consumer-access")
+        page.driver.post "#{project.path}#{pls.path}/consumer-access", {
+          psc_connection_ids: ["132500888008261634"], psc_connection_descriptions: ["kept"],
+          endpoints: [other, ""], endpoint_descriptions: ["by endpoint", ""],
+          _csrf:,
+        }
+        expect(page.driver.response.status).to eq 302
+
+        gcp = pls.private_link_service_gcp_resource.reload
+        expect(gcp.approved_psc_connections).to eq [{psc_connection_id: "132500888008261634", state: "matched", endpoint:, connected: true, status: "ACCEPTED", description: "kept"}]
+        expect(gcp.approved_endpoints.map { it[:endpoint] }).to eq [other]
+        expect(Semaphore.where(strand_id: pls.id, name: "update_permissions").count).to be >= 1
+
+        visit "#{project.path}#{pls.path}/connections"
+        expect(page).to have_field("psc_connection_ids[]", with: "132500888008261634")
+        expect(page).to have_field("endpoints[]", with: other)
+        # The other kinds cannot be edited while endpoints are approved.
+        %w[project network].each do |kind|
+          within "#pl-consumer-section-#{kind}" do
+            expect(page).to have_no_css "input:not([disabled]), button:not([disabled])"
+            expect(page).to have_css "input[disabled]"
+            expect(page).to have_css "button[disabled]", text: "Add another"
+            expect(page).to have_css "button[disabled]", text: "Remove"
+          end
+        end
+        expect(page).to have_css "#pl-consumer-section-project.opacity-50"
+        expect(page).to have_no_css "#pl-consumer-section-endpoint.opacity-50"
+        expect(page).to have_no_css "#pl-consumer-section-endpoint [disabled]"
+
+        # An endpoint a PSC connection ID found is that entry's.
+        _csrf = csrf_token("form-private-link-service-consumer-access")
+        page.driver.post "#{project.path}#{pls.path}/consumer-access", {psc_connection_ids: ["132500888008261634"], psc_connection_descriptions: [""], endpoints: [endpoint], endpoint_descriptions: [""], _csrf:}
+        expect(page.driver.response.body).to include "Already approved by PSC connection ID 132500888008261634"
+        expect(gcp.reload.approved_endpoints.map { it[:endpoint] }).to eq [other]
+      end
+
+      it "refuses to mix endpoints, projects and networks" do
+        approve(0, value: endpoint)
+        visit "#{project.path}#{pls.path}/connections"
+        _csrf = csrf_token("form-private-link-service-consumer-access")
+        page.driver.post "#{project.path}#{pls.path}/consumer-access", {endpoints: [endpoint], endpoint_descriptions: [""], project_ids: ["consumer-project"], project_connection_limits: [""], project_descriptions: [""], _csrf:}
+        expect(page.driver.response.body).to include "A service accepts consumers of one kind"
+        gcp = pls.private_link_service_gcp_resource.reload
+        expect(gcp.approved_projects).to eq []
+        expect(gcp.approved_endpoints.map { it[:endpoint] }).to eq [endpoint]
+
+        # Changing kind: the endpoints are left out, so that list is emptied.
+        page.driver.post "#{project.path}#{pls.path}/consumer-access", {project_ids: ["consumer-project"], project_connection_limits: ["3"], project_descriptions: [""], _csrf:}
+        expect(page.driver.response.status).to eq 302
+        gcp.reload
+        expect(gcp.approved_endpoints).to eq []
+        expect(gcp.approved_projects.map { [it[:project], it[:connection_limit]] }).to eq [["consumer-project", 3]]
+
+        visit "#{project.path}#{pls.path}/connections"
+        expect(page).to have_no_css "#pl-consumer-section-project [disabled]"
+        expect(page).to have_css "#pl-consumer-section-endpoint input[disabled]"
+        expect(page).to have_css "#pl-consumer-section-network input[disabled]"
+      end
+
+      it "leaves every kind open while nothing is approved" do
+        visit "#{project.path}#{pls.path}/connections"
+        expect(page).to have_no_css "#form-private-link-service-consumer-access [disabled]"
+      end
+
+      it "has no such note for endpoints approved as endpoints" do
+        approve(0, value: endpoint, description: "analytics team")
+        visit "#{project.path}#{pls.path}/connections"
+        expect(page.status_code).to eq 200
+
+        expect(page).to have_field("endpoints[]", with: endpoint)
+        expect(page).to have_no_css "#pl-endpoints-by-psc-connection"
+        expect(page).to have_no_content "Approved by PSC connection ID"
+      end
+    end
+
     describe "settings" do
       let(:ps) { assemble_ps("ps-aws", aws_location.id) }
       let(:pls) { assemble_pls("pl-1", ps) }

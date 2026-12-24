@@ -7,7 +7,7 @@ class Prog::Vnet::PrivateLinkServiceNexus < Prog::Base
 
   DEFAULT_POSTGRES_PORTS = [[5432, 5432], [6432, 6432]].freeze
 
-  def self.assemble(project_id:, private_subnet_id:, name:, allowed_principals:, postgres_resource_id:, ports:, ip_address_type:, aws_supported_regions: [], aws_allowed_vpc_endpoints: [])
+  def self.assemble(project_id:, private_subnet_id:, name:, allowed_principals:, postgres_resource_id:, ports:, ip_address_type:, aws_supported_regions: [], aws_allowed_vpc_endpoints: [], gcp_private_dns_name: nil)
     DB.transaction do
       unless (ps = PrivateSubnet[private_subnet_id])
         fail "No existing private subnet"
@@ -18,13 +18,21 @@ class Prog::Vnet::PrivateLinkServiceNexus < Prog::Base
       if provider == "gcp"
         validate_gcp(ps, PostgresResource[postgres_resource_id], ports)
         ip_address_type = "dual"
+      elsif gcp_private_dns_name
+        fail "A private DNS name can only be set on a GCP service"
       end
       unless (aws_supported_regions - PrivateLinkServiceAwsResource::SUPPORTED_REGIONS).empty?
         fail "Unsupported AWS region for cross-region access"
       end
       Validation.validate_name(name)
 
-      private_dns_name = PrivateLinkService.default_private_dns_name(PostgresResource[postgres_resource_id]) if postgres_resource_id && provider == "aws"
+      # AWS: derived from the resource and verified with a TXT record we
+      # publish. GCP: optional, the owner's choice, verified by GCP alone.
+      private_dns_name = if provider == "gcp"
+        PrivateLinkServiceGcpResource.normalize_private_dns_name(gcp_private_dns_name)
+      elsif postgres_resource_id
+        PrivateLinkService.default_private_dns_name(PostgresResource[postgres_resource_id])
+      end
 
       pls = PrivateLinkService.create(
         project_id:,
@@ -44,7 +52,7 @@ class Prog::Vnet::PrivateLinkServiceNexus < Prog::Base
       )
 
       if provider == "gcp"
-        PrivateLinkServiceGcpResource.create_with_id(pls, gcp_vpc_id: ps.gcp_vpc.id)
+        PrivateLinkServiceGcpResource.create_with_id(pls, gcp_vpc_id: ps.gcp_vpc.id, **PrivateLinkServiceGcpResource.initial_names(pls.ubid))
       else
         aws = PrivateLinkServiceAwsResource.create_with_id(pls, supported_regions: Sequel.pg_array((aws_supported_regions - [ps.location.name]).uniq.sort, :text))
         unless aws_allowed_vpc_endpoints.empty?
@@ -64,6 +72,10 @@ class Prog::Vnet::PrivateLinkServiceNexus < Prog::Base
     end
     unless ports.all? { |port, target_port| port == target_port }
       fail Validation::ValidationFailed.new("ports" => "GCP does not remap ports: port and target port must be equal")
+    end
+    allowed = PrivateLinkServiceGcpResource.allowed_ports(pg.project)
+    unless (refused = ports.map(&:last) - allowed).empty?
+      fail Validation::ValidationFailed.new("ports" => "Port #{refused.join(", ")} cannot be exposed; this project may expose: #{allowed.empty? ? "none" : allowed.join(", ")}")
     end
     fail Validation::ValidationFailed.new("private_subnet_id" => "The private subnet has no GCP VPC yet") unless ps.gcp_vpc
   end

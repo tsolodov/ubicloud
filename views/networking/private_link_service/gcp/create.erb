@@ -46,14 +46,14 @@
           <%== part(
             "components/form/section",
             label: "Ports",
-            content: "GCP does not remap ports, so the consumer connects on the port the server listens on. Defaults cover PostgreSQL (5432) and PgBouncer (6432).",
+            content: "GCP does not remap ports, so the consumer connects on the port the server listens on. This project may expose: #{(allowed_ports = PrivateLinkServiceGcpResource.allowed_ports(@project)).empty? ? "no ports" : allowed_ports.join(", ")}.",
             separator: true
           ) %>
         </div>
 
         <div class="col-span-6 col-start-1 md:col-end-4 xl:col-end-3 space-y-2 text-gray-900">
           <div id="ports" class="space-y-2" data-multi-input>
-            <% [5432, 6432].each_with_index do |port, i| %>
+            <% (allowed_ports.empty? ? [nil] : allowed_ports).each_with_index do |port, i| %>
               <div class="flex gap-2 multi-input-row">
                 <input
                   type="number"
@@ -80,6 +80,24 @@
           <% end %>
 
           <%== part("components/button", text: "Add another port", extra_class: "add-multi-input", attributes: {"type" => "button", "data-target" => "#ports"}) %>
+        </div>
+
+        <div class="col-span-6">
+          <%== part(
+            "components/form/section",
+            label: "Private DNS (optional)",
+            content: "A DNS domain for the service attachment, written as the domain or as its wildcard (*.domain). For every consumer endpoint, GCP then creates the record <endpoint name>.<domain> in the consumer's VPC. GCP checks the ownership of the domain: it must be verified in Google Search Console for the service account that publishes the service. A domain GCP refuses does not stop the service, which is then created without DNS. The domain cannot be changed after the service is created.",
+            separator: true
+          ) %>
+        </div>
+
+        <div class="col-span-6 col-start-1 md:col-end-4 xl:col-end-3">
+          <%== part(
+            "components/form/text",
+            name: "private_dns_name",
+            label: "Private DNS Domain",
+            attributes: {placeholder: "us-east4.p.example.com"}
+          ) %>
         </div>
 
         <div class="col-span-6 flex items-center justify-end gap-x-6">
